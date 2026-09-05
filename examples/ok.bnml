@@ -1,0 +1,8 @@
+; A valid BNML tree.
+; Blank lines and comments are ignored.
+
+0 person
+1 name: Ada
+1 address
+2 city: London
+2 note: see section 3: extras
