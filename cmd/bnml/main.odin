@@ -58,7 +58,11 @@ main :: proc() {
 		}
 		defer bnml.destroy_tree(&roots)
 
-		results := bnml.find_nodes(roots[:], args[3])
+		results, find_err := bnml.find_nodes(roots[:], args[3])
+		if find_err != .None {
+			fmt.printf("Error in '%s': %v\n", filepath, find_err)
+			os.exit(1)
+		}
 		defer delete(results)
 
 		if len(results) == 0 {

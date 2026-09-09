@@ -68,6 +68,16 @@ Shared builds hide non-API symbols: GNU ld uses `c/libbnml.version`, Darwin uses
 
 macOS shared builds use `-linker:lld`. Odin 2026-09 passes `-Wl,-init,'__odin_entry_point'`; Apple’s ld treats those quotes as part of the symbol name. lld ignores `-init`, which is fine — the C API starts the Odin runtime on the first call. Expect `ld64.lld: warning: Option '-init' is not yet implemented`.
 
+## Tests
+
+From the repository root:
+
+```sh
+odin test tests
+```
+
+C tests run as part of `c/build.sh` / `c/build.bat`. Run those from the repository root so `examples/ok.bnml` resolves.
+
 ## CLI
 
 ```
@@ -115,7 +125,11 @@ main :: proc() {
 
 	bnml.print_tree(roots[:])
 
-	hits := bnml.find_nodes(roots[:], "name")
+	hits, find_err := bnml.find_nodes(roots[:], "name")
+	if find_err != .None {
+		fmt.println(find_err)
+		return
+	}
 	defer delete(hits)
 }
 ```

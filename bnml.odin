@@ -31,6 +31,9 @@ read_lines :: proc(
 ) {
 	file, read_err := os.read_entire_file(path, allocator)
 	if read_err != nil {
+		if _, is_alloc := read_err.(runtime.Allocator_Error); is_alloc {
+			return nil, nil, .Out_Of_Memory
+		}
 		return nil, nil, .File_Read_Failed
 	}
 
@@ -65,6 +68,7 @@ strip :: proc(lines : ^[dynamic]string) {
 	resize(lines, write_idx)
 }
 
+@(private)
 split_digits_prefix :: proc(line : string) -> (prefix : string, rest : string) {
 	split_idx := len(line)
 	for r, idx in line {
@@ -76,6 +80,7 @@ split_digits_prefix :: proc(line : string) -> (prefix : string, rest : string) {
 	return line[:split_idx], strings.trim_left_space(line[split_idx:])
 }
 
+@(private)
 split_at_colon :: proc(s : string) -> (left : string, right : string, ok : bool) {
 	for idx := 0; idx < len(s); idx += 1 {
 		if s[idx] == ':' {
@@ -113,6 +118,7 @@ validate :: proc(lines : []string) -> Error {
 	return .None
 }
 
+@(private)
 unescape :: proc(line : string, allocator := context.allocator) -> (string, Error) {
 	sb : strings.Builder
 	if _, init_err := strings.builder_init(&sb, allocator); init_err != nil {
@@ -121,14 +127,15 @@ unescape :: proc(line : string, allocator := context.allocator) -> (string, Erro
 
 	escaped := false
 	for r in line {
-		if escaped {
-			strings.write_rune(&sb, r)
-			escaped = false
-		} else if r == '\\' {
+		if !escaped && r == '\\' {
 			escaped = true
-		} else {
-			strings.write_rune(&sb, r)
+			continue
 		}
+		if _, write_err := strings.write_rune(&sb, r); write_err != .None {
+			strings.builder_destroy(&sb)
+			return "", .Out_Of_Memory
+		}
+		escaped = false
 	}
 	return strings.to_string(sb), .None
 }
@@ -272,26 +279,43 @@ destroy_tree :: proc(roots : ^[dynamic]^Node, allocator := context.allocator) {
 	delete(roots^)
 }
 
-_traverse :: proc(node : ^Node, target_key : string, results : ^[dynamic]^Node) {
-	if node == nil do return
+@(private)
+_traverse :: proc(node : ^Node, target_key : string, results : ^[dynamic]^Node) -> Error {
+	if node == nil do return .None
 
 	if node.key == target_key {
-		append(results, node)
+		if _, append_err := append(results, node); append_err != nil {
+			return .Out_Of_Memory
+		}
 	}
 
 	for child in node.children {
-		_traverse(child, target_key, results)
+		if err := _traverse(child, target_key, results); err != .None {
+			return err
+		}
 	}
+	return .None
 }
 
 find_nodes :: proc(
 	roots : []^Node,
 	target_key : string,
 	allocator := context.allocator,
-) -> [dynamic]^Node {
-	results := make([dynamic]^Node, allocator)
-	for root in roots {
-		_traverse(root, target_key, &results)
+) -> (
+	results : [dynamic]^Node,
+	err : Error,
+) {
+	made, make_err := make([dynamic]^Node, allocator)
+	if make_err != nil {
+		return nil, .Out_Of_Memory
 	}
-	return results
+	results = made
+
+	for root in roots {
+		if trav_err := _traverse(root, target_key, &results); trav_err != .None {
+			delete(results)
+			return nil, trav_err
+		}
+	}
+	return results, .None
 }
