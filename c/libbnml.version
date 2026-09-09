@@ -1,0 +1,25 @@
+/* Shared Odin builds still define a dummy main despite -no-entry-point.
+   local: * keeps that and the rest of the runtime out of the .so ABI.
+   Keep the global list in sync with c/libbnml.exports. */
+{
+	global:
+		bnml_parse_file;
+		bnml_parse_string;
+		bnml_parse_buffer;
+		bnml_validate_file;
+		bnml_validate_string;
+		bnml_validate_buffer;
+		bnml_tree_destroy;
+		bnml_tree_root_count;
+		bnml_tree_root;
+		bnml_node_key;
+		bnml_node_value;
+		bnml_node_child_count;
+		bnml_node_child;
+		bnml_print_tree;
+		bnml_print_node;
+		bnml_find;
+		bnml_error_string;
+	local:
+		*;
+};

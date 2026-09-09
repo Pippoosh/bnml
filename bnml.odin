@@ -1,5 +1,6 @@
 package bnml
 
+import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:strconv"
@@ -11,6 +12,7 @@ Error :: enum {
 	File_Read_Failed,
 	Invalid_Indent_Sequence,
 	Malformed_Line,
+	Out_Of_Memory,
 }
 
 Node :: struct {
@@ -32,14 +34,22 @@ read_lines :: proc(
 		return nil, nil, .File_Read_Failed
 	}
 
-	lines = make([dynamic]string, allocator)
+	lines_ok, lines_err := make([dynamic]string, allocator)
+	if lines_err != nil {
+		delete(file, allocator)
+		return nil, nil, .Out_Of_Memory
+	}
 
 	file_str := string(file)
 	for line in strings.split_lines_iterator(&file_str) {
-		append(&lines, line)
+		if _, append_err := append(&lines_ok, line); append_err != nil {
+			delete(lines_ok)
+			delete(file, allocator)
+			return nil, nil, .Out_Of_Memory
+		}
 	}
 
-	return lines, file, .None
+	return lines_ok, file, .None
 }
 
 strip :: proc(lines : ^[dynamic]string) {
@@ -103,9 +113,11 @@ validate :: proc(lines : []string) -> Error {
 	return .None
 }
 
-unescape :: proc(line : string, allocator := context.allocator) -> string {
+unescape :: proc(line : string, allocator := context.allocator) -> (string, Error) {
 	sb : strings.Builder
-	strings.builder_init(&sb, allocator)
+	if _, init_err := strings.builder_init(&sb, allocator); init_err != nil {
+		return "", .Out_Of_Memory
+	}
 
 	escaped := false
 	for r in line {
@@ -118,7 +130,7 @@ unescape :: proc(line : string, allocator := context.allocator) -> string {
 			strings.write_rune(&sb, r)
 		}
 	}
-	return strings.to_string(sb)
+	return strings.to_string(sb), .None
 }
 
 parse_unchecked :: proc(
@@ -128,29 +140,74 @@ parse_unchecked :: proc(
 	roots : [dynamic]^Node,
 	err : Error,
 ) {
-	roots = make([dynamic]^Node, allocator)
-	stack := make([dynamic]^Node, context.temp_allocator)
+	fail :: proc(allocated : [dynamic]^Node, extra : ^Node, a : runtime.Allocator, err : Error) -> (roots : [dynamic]^Node, e : Error) {
+		if extra != nil {
+			destroy_node(extra, a)
+		}
+		allocated := allocated
+		destroy_tree(&allocated, a)
+		return nil, err
+	}
+
+	made, make_err := make([dynamic]^Node, allocator)
+	if make_err != nil {
+		return nil, .Out_Of_Memory
+	}
+	roots = made
+
+	stack, stack_err := make([dynamic]^Node, allocator)
+	if stack_err != nil {
+		return fail(roots, nil, allocator, .Out_Of_Memory)
+	}
+	defer delete(stack)
 
 	for line in lines {
 		prefix, rest := split_digits_prefix(line)
 		depth, _ := strconv.parse_int(prefix)
 		key, val, _ := split_at_colon(rest)
 
-		node := new(Node, allocator)
-		node.key = unescape(key, allocator)
-		node.value = strings.clone(val, allocator)
-		node.children = make([dynamic]^Node, allocator)
-
-		if depth == 0 {
-			append(&roots, node)
-		} else {
-			if depth - 1 >= len(stack) {
-				return nil, .Invalid_Indent_Sequence
-			}
-			append(&stack[depth - 1].children, node)
+		node, node_err := new(Node, allocator)
+		if node_err != nil {
+			return fail(roots, nil, allocator, .Out_Of_Memory)
 		}
 
-		resize(&stack, depth + 1)
+		unescaped, unescape_err := unescape(key, allocator)
+		if unescape_err != .None {
+			free(node, allocator)
+			return fail(roots, nil, allocator, unescape_err)
+		}
+		node.key = unescaped
+
+		cloned, clone_err := strings.clone(val, allocator)
+		if clone_err != nil {
+			delete(node.key, allocator)
+			free(node, allocator)
+			return fail(roots, nil, allocator, .Out_Of_Memory)
+		}
+		node.value = cloned
+
+		children, child_err := make([dynamic]^Node, allocator)
+		if child_err != nil {
+			return fail(roots, node, allocator, .Out_Of_Memory)
+		}
+		node.children = children
+
+		if depth == 0 {
+			if _, append_err := append(&roots, node); append_err != nil {
+				return fail(roots, node, allocator, .Out_Of_Memory)
+			}
+		} else {
+			if depth - 1 >= len(stack) {
+				return fail(roots, node, allocator, .Invalid_Indent_Sequence)
+			}
+			if _, append_err := append(&stack[depth - 1].children, node); append_err != nil {
+				return fail(roots, node, allocator, .Out_Of_Memory)
+			}
+		}
+
+		if resize_err := resize(&stack, depth + 1); resize_err != nil {
+			return fail(roots, nil, allocator, .Out_Of_Memory)
+		}
 		stack[depth] = node
 	}
 

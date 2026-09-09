@@ -1,0 +1,18 @@
+# Keep in sync with c/libbnml.version. Darwin ld prefixes C symbols with _.
+_bnml_parse_file
+_bnml_parse_string
+_bnml_parse_buffer
+_bnml_validate_file
+_bnml_validate_string
+_bnml_validate_buffer
+_bnml_tree_destroy
+_bnml_tree_root_count
+_bnml_tree_root
+_bnml_node_key
+_bnml_node_value
+_bnml_node_child_count
+_bnml_node_child
+_bnml_print_tree
+_bnml_print_node
+_bnml_find
+_bnml_error_string
