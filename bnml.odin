@@ -1,78 +1,104 @@
+/*
+bnml is a small indented key-value format.
+
+Each node line is `<depth index><key>:<value>`, or `<depth index><key>@<type>:<value>`.
+Depth starts at 0 and may increase by at most 1 from the previous node.
+Blank lines and `;` comment-only lines are ignored.
+*/
 package bnml
 
-import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:strconv"
 import "core:strings"
-import "core:unicode"
 
-Error :: enum {
+/*
+Kinds of bnml errors.
+
+- `None`: no error
+- `Invalid_Type_Annotation`: `@type` is not `string`, `int`, `float`, or `bool`
+- `Invalid_Depth_Jump`: depth increased by more than 1, or a child appeared with no parent
+- `Invalid_Syntax`: a type annotation was given without a key name
+- `Failed_Conversion`: a depth prefix or typed value could not be parsed
+*/
+Error_Kind :: enum {
 	None = 0,
-	File_Read_Failed,
-	Invalid_Indent_Sequence,
-	Malformed_Line,
-	Out_Of_Memory,
+	Invalid_Type_Annotation,
+	Invalid_Depth_Jump,
+	Invalid_Syntax,
+	Failed_Conversion,
 }
 
+/*
+A parse or validation error.
+
+`kind == .None` means success.
+`line` is 1-based.
+`desc` is produced with `fmt.tprintf` and is valid until the next temporary allocator reset.
+*/
+Error :: struct {
+	kind: Error_Kind,
+	line: int,
+	desc: string,
+}
+
+/*
+A bnml value.
+
+Untyped values are stored as `string`.
+Typed values use `string`, `int`, `f32`, or `bool`.
+*/
+Value :: union {
+	string,
+	int,
+	f32,
+	bool,
+}
+
+/*
+Represents `<depth index><key>:<value>` literally.
+Children are all the nodes one layer deeper and directly below the current node in the bnml file.
+*/
 Node :: struct {
-	key :      string,
-	value :    string,
-	children : [dynamic]^Node,
+	key:      string,
+	value:    Value,
+	children: [dynamic]^Node,
 }
 
+/*
+Reads lines from a file into a `[dynamic]string`.
+
+NOTE:
+- `lines` contains strings that reference `file_data`.
+- `file_data` must remain alive while any string in `lines` is used.
+- Free `lines` before `file_data`.
+*/
 read_lines :: proc(
-	path : string,
+	path: string,
 	allocator := context.allocator,
 ) -> (
-	lines : [dynamic]string,
-	file_data : []byte,
-	err : Error,
+	lines: [dynamic]string,
+	file_data: []byte,
+	err: os.Error,
 ) {
-	file, read_err := os.read_entire_file(path, allocator)
-	if read_err != nil {
-		if _, is_alloc := read_err.(runtime.Allocator_Error); is_alloc {
-			return nil, nil, .Out_Of_Memory
-		}
-		return nil, nil, .File_Read_Failed
-	}
-
-	lines_ok, lines_err := make([dynamic]string, allocator)
-	if lines_err != nil {
-		delete(file, allocator)
-		return nil, nil, .Out_Of_Memory
-	}
-
+	file, file_read_err := os.read_entire_file(path, allocator)
+	if file_read_err != nil do return nil, nil, file_read_err
 	file_str := string(file)
+	lines = make([dynamic]string, allocator)
 	for line in strings.split_lines_iterator(&file_str) {
-		if _, append_err := append(&lines_ok, line); append_err != nil {
-			delete(lines_ok)
-			delete(file, allocator)
-			return nil, nil, .Out_Of_Memory
-		}
+		append(&lines, line)
 	}
-
-	return lines_ok, file, .None
+	return lines, file, nil
 }
 
-strip :: proc(lines : ^[dynamic]string) {
-	write_idx := 0
-	for line in lines^ {
-		trimmed := strings.trim_space(line)
-		if trimmed == "" || strings.has_prefix(trimmed, ";") {
-			continue
-		}
-		lines[write_idx] = trimmed
-		write_idx += 1
-	}
-	resize(lines, write_idx)
-}
-
+/*
+Split the line `<depth index><key>:<value>` into `<depth index>` and `<key>:<value>`
+*/
 @(private)
-split_digits_prefix :: proc(line : string) -> (prefix : string, rest : string) {
+split_digits_prefix :: proc(line: string) -> (prefix: string, rest: string) {
 	split_idx := len(line)
 	for r, idx in line {
-		if !unicode.is_digit(r) {
+		if !(r >= '0' && r <= '9') {
 			split_idx = idx
 			break
 		}
@@ -80,242 +106,230 @@ split_digits_prefix :: proc(line : string) -> (prefix : string, rest : string) {
 	return line[:split_idx], strings.trim_left_space(line[split_idx:])
 }
 
+/*
+Checks that every node line has a depth prefix, and that depth never jumps by more than 1.
+
+Does not check key/value syntax or type annotations.
+On error, `err.line` is 1-based.
+
+NOTE:
+- Blank files are valid
+- Newlines are valid
+- Empty kv pairs are valid
+- Comment only lines are valid. Comments cannot be on the same line as a node.
+*/
+validate_depths :: proc(lines: []string) -> (err: Error) {
+	root := -1
+	for line, idx in lines {
+		trimmed := strings.trim_space(line)
+		if trimmed == "" do continue
+		if trimmed[0] == ';' do continue
+
+		prefix, _ := split_digits_prefix(trimmed)
+
+		prefix_num, conv_ok := strconv.parse_int(prefix)
+		if !conv_ok do return {.Failed_Conversion, idx + 1, fmt.tprintf("Failed to convert: `%v` to int", prefix)}
+		if prefix_num > root + 1 do return {.Invalid_Depth_Jump, idx + 1, fmt.tprintf("Depth jumped from %v to %v", root, prefix_num)}
+		root = prefix_num
+	}
+	return {}
+}
+
+/*
+Index of first occurrence of `r` in `line`
+*/
 @(private)
-split_at_colon :: proc(s : string) -> (left : string, right : string, ok : bool) {
-	for idx := 0; idx < len(s); idx += 1 {
-		if s[idx] == ':' {
-			bs_count := 0
-			check_idx := idx - 1
-			for check_idx >= 0 && s[check_idx] == '\\' {
-				bs_count += 1
-				check_idx -= 1
-			}
-
-			if bs_count % 2 == 0 {
-				return strings.trim_space(s[:idx]), strings.trim_space(s[idx + 1:]), true
-			}
-		}
+first_idx :: proc(line: string, r: rune) -> (idx: int, found: bool) {
+	for c, idx in line {
+		if c == r do return idx, true
 	}
-	return strings.trim_space(s), "", false
+	return len(line), false
 }
 
-validate :: proc(lines : []string) -> Error {
-	last := -1
-	for line in lines {
-		prefix, _ := split_digits_prefix(line)
-		if prefix == "" {
-			return .Malformed_Line
-		}
-		prefix_num, ok := strconv.parse_int(prefix)
-		if !ok {
-			return .Malformed_Line
-		}
-		if prefix_num > last + 1 {
-			return .Invalid_Indent_Sequence
-		}
-		last = prefix_num
-	}
-	return .None
-}
+/*
+Parses `<key>:<value>` or `<key>@<type>:<value>`.
+Spaces are optional between `@` and `:`.
 
+Untyped values are stored as `string`.
+An empty kv pair is valid.
+On error, `err.line` is 0; the caller fills in the 1-based line.
+*/
 @(private)
-unescape :: proc(line : string, allocator := context.allocator) -> (string, Error) {
-	sb : strings.Builder
-	if _, init_err := strings.builder_init(&sb, allocator); init_err != nil {
-		return "", .Out_Of_Memory
-	}
-
-	escaped := false
-	for r in line {
-		if !escaped && r == '\\' {
-			escaped = true
-			continue
-		}
-		if _, write_err := strings.write_rune(&sb, r); write_err != .None {
-			strings.builder_destroy(&sb)
-			return "", .Out_Of_Memory
-		}
-		escaped = false
-	}
-	return strings.to_string(sb), .None
-}
-
-parse_unchecked :: proc(
-	lines : []string,
-	allocator := context.allocator,
-) -> (
-	roots : [dynamic]^Node,
-	err : Error,
-) {
-	fail :: proc(allocated : [dynamic]^Node, extra : ^Node, a : runtime.Allocator, err : Error) -> (roots : [dynamic]^Node, e : Error) {
-		if extra != nil {
-			destroy_node(extra, a)
-		}
-		allocated := allocated
-		destroy_tree(&allocated, a)
-		return nil, err
-	}
-
-	made, make_err := make([dynamic]^Node, allocator)
-	if make_err != nil {
-		return nil, .Out_Of_Memory
-	}
-	roots = made
-
-	stack, stack_err := make([dynamic]^Node, allocator)
-	if stack_err != nil {
-		return fail(roots, nil, allocator, .Out_Of_Memory)
-	}
-	defer delete(stack)
-
-	for line in lines {
-		prefix, rest := split_digits_prefix(line)
-		depth, _ := strconv.parse_int(prefix)
-		key, val, _ := split_at_colon(rest)
-
-		node, node_err := new(Node, allocator)
-		if node_err != nil {
-			return fail(roots, nil, allocator, .Out_Of_Memory)
-		}
-
-		unescaped, unescape_err := unescape(key, allocator)
-		if unescape_err != .None {
-			free(node, allocator)
-			return fail(roots, nil, allocator, unescape_err)
-		}
-		node.key = unescaped
-
-		cloned, clone_err := strings.clone(val, allocator)
-		if clone_err != nil {
-			delete(node.key, allocator)
-			free(node, allocator)
-			return fail(roots, nil, allocator, .Out_Of_Memory)
-		}
-		node.value = cloned
-
-		children, child_err := make([dynamic]^Node, allocator)
-		if child_err != nil {
-			return fail(roots, node, allocator, .Out_Of_Memory)
-		}
-		node.children = children
-
-		if depth == 0 {
-			if _, append_err := append(&roots, node); append_err != nil {
-				return fail(roots, node, allocator, .Out_Of_Memory)
+split_kv :: proc(kv: string) -> (key: string, value: Value, err: Error) {
+	input := strings.trim_space(kv)
+	if len(input) == 0 do return "", "", {}
+	colon_idx, found_colon := first_idx(input, ':')
+	annot_idx, found_annot := first_idx(input, '@')
+	if found_colon && colon_idx < annot_idx do found_annot = false
+	if !found_annot {
+		key = strings.trim_space(input[:colon_idx])
+		value = strings.trim_space(input[colon_idx + 1:]) if found_colon else ""
+	} else {
+		key = strings.trim_space(input[:annot_idx])
+		if len(key) == 0 do return "", "", {.Invalid_Syntax, 0, "Type annotation without key name"}
+		annot := strings.trim_space(input[annot_idx + 1:colon_idx])
+		if !found_colon {
+			switch annot {
+			case "string":
+				value = ""
+			case "int":
+				value = 0
+			case "float":
+				value = f32(0)
+			case "bool":
+				value = false
+			case:
+				return key, nil, {
+					.Invalid_Type_Annotation,
+					0,
+					fmt.tprintf("Invalid type annotation: `%v`", annot),
+				}
 			}
 		} else {
-			if depth - 1 >= len(stack) {
-				return fail(roots, node, allocator, .Invalid_Indent_Sequence)
-			}
-			if _, append_err := append(&stack[depth - 1].children, node); append_err != nil {
-				return fail(roots, node, allocator, .Out_Of_Memory)
+			raw_value := strings.trim_space(input[colon_idx + 1:])
+			switch annot {
+			case "string":
+				value = raw_value
+			case "int":
+				res, ok := strconv.parse_int(raw_value)
+				if !ok do return key, nil, {.Failed_Conversion, 0, fmt.tprintf("Failed to convert: `%v` to int", raw_value)}
+				value = res
+			case "float":
+				res, ok := strconv.parse_f32(raw_value)
+				if !ok do return key, nil, {.Failed_Conversion, 0, fmt.tprintf("Failed to convert: `%v` to float", raw_value)}
+				value = res
+			case "bool":
+				if raw_value == "true" do value = true
+				else if raw_value == "false" do value = false
+				else do return key, nil, {.Failed_Conversion, 0, fmt.tprintf("Failed to convert: `%v` to bool", raw_value)}
+			case:
+				return key, nil, {
+					.Invalid_Type_Annotation,
+					0,
+					fmt.tprintf("Invalid type annotation: `%v`", annot),
+				}
 			}
 		}
-
-		if resize_err := resize(&stack, depth + 1); resize_err != nil {
-			return fail(roots, nil, allocator, .Out_Of_Memory)
-		}
-		stack[depth] = node
 	}
-
-	return roots, .None
+	return key, value, {}
 }
 
-parse :: proc(
-	lines : []string,
+/*
+Parses nodes at `depth` from `lines`.
+
+`end_idx` is the index in `lines` where parsing stopped.
+On error, `err.line` is 1-based relative to `lines`.
+*/
+@(private)
+parse_internal :: proc(
+	lines: []string,
+	depth := 0,
 	allocator := context.allocator,
 ) -> (
-	roots : [dynamic]^Node,
-	err : Error,
+	nodes: [dynamic]^Node,
+	end_idx: int,
+	err: Error,
 ) {
-	if err := validate(lines); err != .None {
+	nodes = make([dynamic]^Node, allocator)
+	idx := 0
+	for idx < len(lines) {
+		line := lines[idx]
+		trimmed := strings.trim_space(line)
+		if trimmed == "" {
+			idx += 1
+			continue
+		}
+		if trimmed[0] == ';' {
+			idx += 1
+			continue
+		}
+
+		prefix, rest := split_digits_prefix(trimmed)
+
+		prefix_num, ok := strconv.parse_int(prefix)
+		if !ok do return nodes, idx, {.Failed_Conversion, idx + 1, fmt.tprintf("Failed to convert: `%v` to int", prefix)}
+
+		if prefix_num == depth {
+			key, val, split_err := split_kv(rest)
+			if split_err.kind != .None do return nodes, idx, {split_err.kind, idx + 1, split_err.desc}
+			n := new(Node, allocator)
+			append(&nodes, n)
+			n.key = key
+			n.value = val
+		} else if prefix_num == depth + 1 {
+			if len(nodes) == 0 do return nodes, 0, {.Invalid_Depth_Jump, idx + 1, "Child node without a parent"}
+			children, end_idx, parse_err := parse_internal(lines[idx:], depth + 1, allocator)
+
+			idx += end_idx
+			nodes[len(nodes) - 1].children = children
+
+			if parse_err.kind != .None {
+				parse_err.line += idx - end_idx
+				return nodes, idx, parse_err
+			}
+			continue
+		} else if prefix_num < depth {
+			return nodes, idx, {}
+		} else {
+			return nodes, idx, {
+				.Invalid_Depth_Jump,
+				idx + 1,
+				fmt.tprintf("Depth jumped from %v to %v", depth, prefix_num),
+			}
+		}
+		idx += 1
+	}
+	return nodes, idx, {}
+}
+
+/*
+Parses bnml `lines` into a tree of nodes.
+
+On success, the caller must free the tree with `destroy_tree`.
+On error, any partial tree is destroyed and `nodes` is nil.
+On error, `err.line` is 1-based.
+
+NOTE:
+- Blank lines are skipped
+- Lines whose first non-space character is `;` are skipped
+- Empty kv pairs are valid
+*/
+parse :: proc(
+	lines: []string,
+	allocator := context.allocator,
+) -> (
+	nodes: [dynamic]^Node,
+	err: Error,
+) {
+	nodes, _, err = parse_internal(lines, 0, allocator)
+	if err.kind != .None {
+		destroy_tree(nodes, allocator)
 		return nil, err
 	}
-
-	return parse_unchecked(lines, allocator)
+	return nodes, err
 }
 
-print_node :: proc(node : ^Node, indent := 0) {
+/*
+Frees `node` and all of its children.
+
+Does nothing if `node` is nil.
+*/
+destroy_node :: proc(node: ^Node, allocator := context.allocator) {
 	if node == nil do return
 
-	for _ in 0 ..< indent {
-		fmt.print("  ")
-	}
-
-	if node.value != "" {
-		fmt.printf("%s: %s\n", node.key, node.value)
-	} else {
-		fmt.printf("%s\n", node.key)
-	}
-
-	for child in node.children {
-		print_node(child, indent + 1)
-	}
-}
-
-print_tree :: proc(roots : []^Node) {
-	for root in roots {
-		print_node(root, 0)
-	}
-}
-
-destroy_node :: proc(node : ^Node, allocator := context.allocator) {
-	if node == nil do return
 	for child in node.children {
 		destroy_node(child, allocator)
 	}
 	delete(node.children)
-
-	delete(node.key, allocator)
-	delete(node.value, allocator)
-
 	free(node, allocator)
 }
 
-destroy_tree :: proc(roots : ^[dynamic]^Node, allocator := context.allocator) {
-	for root in roots {
-		destroy_node(root, allocator)
+/*
+Frees every node in `roots` and the `roots` array itself.
+*/
+destroy_tree :: proc(roots: [dynamic]^Node, allocator := context.allocator) {
+	for node in roots {
+		destroy_node(node, allocator)
 	}
-	delete(roots^)
-}
-
-@(private)
-_traverse :: proc(node : ^Node, target_key : string, results : ^[dynamic]^Node) -> Error {
-	if node == nil do return .None
-
-	if node.key == target_key {
-		if _, append_err := append(results, node); append_err != nil {
-			return .Out_Of_Memory
-		}
-	}
-
-	for child in node.children {
-		if err := _traverse(child, target_key, results); err != .None {
-			return err
-		}
-	}
-	return .None
-}
-
-find_nodes :: proc(
-	roots : []^Node,
-	target_key : string,
-	allocator := context.allocator,
-) -> (
-	results : [dynamic]^Node,
-	err : Error,
-) {
-	made, make_err := make([dynamic]^Node, allocator)
-	if make_err != nil {
-		return nil, .Out_Of_Memory
-	}
-	results = made
-
-	for root in roots {
-		if trav_err := _traverse(root, target_key, &results); trav_err != .None {
-			delete(results)
-			return nil, trav_err
-		}
-	}
-	return results, .None
+	delete(roots)
 }

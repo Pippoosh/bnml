@@ -1,18 +1,13 @@
-/bnml
-/bnml_c
-/bnml_c.exe
-/bnml_c_test
-/bnml_c_test.exe
-/bnml_c_test_static
-/libbnml.a
-/libbnml.so
-/libbnml.dylib
-/libbnml.dll
-/bnml.dll
-/bnml.lib
-/bnml_static.lib
-/bnml.exp
-/bnml.pdb
-*.exe
-*.ilk
-*.obj
+# Odin test/build output
+*.bin
+*.o
+*.a
+*.dylib
+*.dSYM/
+tests/tests
+
+# Scratch file from read_lines_loads_file if a test is interrupted
+tests/tmp_read_lines.bnml
+
+# macOS
+.DS_Store

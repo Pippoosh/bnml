@@ -1,8 +1,10 @@
 ; A valid BNML tree.
 ; Blank lines and comments are ignored.
 
-0 person
-1 name: Ada
-1 address
-2 city: London
-2 note: see section 3: extras
+0 cat: Pippin
+1 age@int: 10
+1 weight@float: 4.5
+1 indoor@bool: true
+1 nick@string: Pippoosh
+1 traits
+2 color: tuxedo

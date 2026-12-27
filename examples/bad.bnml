@@ -1,3 +1,11 @@
-; Invalid: depth jumps from 0 to 2.
-0 person
-2 city: London
+; Common BNML errors.
+; This file fails validation: depth jumps from 0 to 2.
+;
+; Other parse errors include:
+; - 0 age@nope: 10          Invalid_Type_Annotation
+; - 0@int: 10               Invalid_Syntax
+; - 0 age@int: ten          Failed_Conversion
+; - name: Pippin            Failed_Conversion (missing depth prefix)
+
+0 cat: Pippin
+2 age@int: 10
